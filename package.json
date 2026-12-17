@@ -1,6 +1,6 @@
 {
   "name": "@farming-labs/skew",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Keep an open page on the release that rendered it, with any framework on any host.",
   "keywords": [
     "deployment",
