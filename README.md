@@ -56,7 +56,7 @@ old tab fetches data (header A)     ──► A, even with cookie B
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | A page load (`Sec-Fetch-Dest: document`, `GET` or `HEAD`) | `current`, and the response sets `__dpl=<current>`                                                      |
 | Anything else, including a form posted without JavaScript | The release its `x-deployment-id` header, `dpl` query parameter, or `__dpl` cookie names, in that order |
-| A release you never registered, or deleted                | `current`                                                                                               |
+| A release you never registered, or deleted                | `current` by default. See [Reject stale writes](#reject-stale-writes).                                  |
 
 The cookie works without client changes. All tabs share it. To keep a request on A after
 another tab opens B, send A's build ID with that request. For example, an app that uses the
@@ -71,6 +71,62 @@ const response = await fetch("/api/orders", {
 
 For assets, use a URL like `/assets/page.js?dpl=A`. These signals apply only to the requests
 that carry them. A plain `fetch("/api/orders")` still follows the shared cookie.
+
+## Keep a tab on its release
+
+The following features require `npm install @farming-labs/skew@beta` on the router and in the app.
+Render the ID of the release serving the page into the HTML, for example
+`<meta name="release" content="a1b2c3">`. Read it once in the browser. The shared cookie can change
+when another tab opens.
+
+```ts
+import { createSkewClient } from "@farming-labs/skew/client";
+
+const page = document.querySelector<HTMLMetaElement>('meta[name="release"]');
+if (!page) throw new Error("Render the release ID in the page head.");
+const client = createSkewClient({ releaseId: page.content });
+
+const orders = await client.fetch("/api/orders");
+const chunk = client.url("/assets/editor.js");
+const form = document.querySelector<HTMLFormElement>("form#save");
+if (form) form.action = client.url("/save");
+```
+
+`client.fetch` sets the deployment header and uses the browser's same-origin mode, including on
+redirects. `client.url` returns an absolute same-origin URL with the deployment query parameter.
+Use it for specific lazy assets and POST actions. Pass the same `header` and `query` names as the
+router if you changed them. For Farm.js, set `header: "x-farm-deployment-id"` on both.
+
+The client leaves global fetch, other tabs, and the framework's own imports alone. An unmodified
+request can still follow the shared cookie. Top-level GET navigations always select the current
+release. A release ID is public and never grants access.
+
+### Reject stale writes
+
+If release A disappears, protect handlers on B from submissions intended for A.
+
+```ts
+const router = createSkewRouter({
+  current: () => current,
+  releases,
+  retirement: { mutations: "reject" },
+});
+```
+
+When the selected ID is unknown or retired, this returns `409` with `Cache-Control: no-store`
+before invoking a handler for any method except GET, HEAD, and OPTIONS. Keep the draft and ask
+the user to reload. Never automatically replay a write. Reads and OPTIONS still fall back to
+the current release. With no ID the router cannot detect a stale write. Omitting `retirement`
+or setting `mutations: "current"` retains the original fallback for all methods.
+
+### Keep cache entries separate
+
+For GET and HEAD, the router adds the deployment header, `Cookie` and `Sec-Fetch-Dest` to `Vary`.
+It preserves existing entries and `Vary: *`. Reads without a registered pin, including page loads,
+get `private, no-store` unless already private or marked no-store. Pinned reads keep the upstream
+cache policy. Configure shared caches to honor these fields and include the query string in the
+cache key. Otherwise run the router before the cache and partition by the selected release.
+Purge old variants when retiring a release if they must stop being served immediately.
 
 ## Frameworks
 
@@ -163,7 +219,7 @@ export default { fetch: router };
 2. Add it: `releases.set(id, createProxy(origin))`.
 3. Make it current. New page loads get it; open pages keep theirs.
 4. Later, retire the old one: `releases.delete(oldId)`, then stop it. Its open pages reach
-   `current` on their next request, and the framework's own mismatch handling takes over.
+   `current` by default. With `mutations: "reject"`, stale writes receive a conflict instead.
 
 `current` and `releases` are read on every request, so change them however you deploy: reload a
 file, read a key-value store, or call an admin route you protect.
@@ -173,13 +229,14 @@ file, read a key-value store, or call an admin route you protect.
 `createSkewRouter(options)` returns the router. `createProxy(origin)` returns a release that
 forwards to `origin`, an `http` or `https` origin with no path.
 
-| Option     | Type                               | Default           | What it is for                                           |
-| ---------- | ---------------------------------- | ----------------- | -------------------------------------------------------- |
-| `current`  | `() => string`                     | required          | The release a page load gets. Called on every request.   |
-| `releases` | `ReadonlyMap<string, SkewRelease>` | required          | The releases still served, by ID. Read on every request. |
-| `header`   | `string`                           | `x-deployment-id` | The header a framework sends with its own requests.      |
-| `query`    | `string`                           | `dpl`             | The query parameter a framework adds to asset URLs.      |
-| `cookie`   | `string`                           | `__dpl`           | The cookie the router sets on each page load.            |
+| Option       | Type                                   | Default                    | What it is for                                           |
+| ------------ | -------------------------------------- | -------------------------- | -------------------------------------------------------- |
+| `current`    | `() => string`                         | required                   | The release a page load gets. Called on every request.   |
+| `releases`   | `ReadonlyMap<string, SkewRelease>`     | required                   | The releases still served, by ID. Read on every request. |
+| `header`     | `string`                               | `x-deployment-id`          | The header a framework sends with its own requests.      |
+| `query`      | `string`                               | `dpl`                      | The query parameter a framework adds to asset URLs.      |
+| `cookie`     | `string`                               | `__dpl`                    | The cookie the router sets on each page load.            |
+| `retirement` | `{ mutations: "current" \| "reject" }` | `{ mutations: "current" }` | How to handle writes for missing releases.               |
 
 Release IDs are 1 to 200 letters, digits, or `. _ ~ -`, because they travel unencoded in a header, a
 query parameter, and a cookie. They are public, so don't put anything secret in one. A request can
@@ -190,8 +247,7 @@ only choose among the releases you registered.
 - **Keep old releases running.** You decide how many to keep and for how long.
 - **Migrate data.** Every retained release shares your database, sessions, and caches, so a change
   to them has to work for all of them.
-- **Vary shared caches.** Put the router in front of any CDN or cache, or add the selected release
-  to the cache key.
+- **Configure your CDN.** Verify that it respects the routing headers and query parameters.
 - **Replace Vercel's Skew Protection.** On Vercel, use the platform's.
 - **Proxy WebSockets.** `createProxy` uses `fetch`, which can't upgrade a connection. Route
   WebSocket paths to your releases another way.

@@ -134,3 +134,84 @@ test("rejects a router it cannot run, with the fix", async () => {
   const invalid = createSkewRouter({ current: () => "A;B", releases });
   await assert.rejects(invalid(new Request(origin)), /for a release ID, not "A;B"/);
 });
+
+test("rejects retired writes before dispatch, with the same pin precedence as reads", async () => {
+  const { releases, calls } = createReleases(["A", "B"]);
+  const route = createSkewRouter({
+    current: () => "B",
+    releases,
+    retirement: { mutations: "reject" },
+  });
+  releases.delete("A");
+  for (const method of ["POST", "PATCH", "PUT", "DELETE"]) {
+    for (const [query, headers] of [
+      ["?dpl=B", { "x-deployment-id": "A", cookie: "__dpl=B" }],
+      ["?dpl=A", { cookie: "__dpl=B" }],
+      ["", { cookie: "__dpl=A" }],
+    ]) {
+      const request = new Request(origin + "/save" + query, { method, headers, body: "draft" });
+      const response = await route(request);
+      assert.equal(response.status, 409);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(request.bodyUsed, false);
+    }
+  }
+  assert.deepEqual(calls, []);
+  for (const method of ["GET", "HEAD", "OPTIONS"]) {
+    await route(new Request(origin + "?dpl=A", { method }));
+  }
+  await route(new Request(origin, { method: "POST" }));
+  await route(new Request(origin + "?dpl=B", { method: "POST", headers: { cookie: "__dpl=A" } }));
+  assert.deepEqual(
+    calls.map(({ id }) => id),
+    ["B", "B", "B", "B", "B"],
+  );
+  assert.throws(
+    () => createSkewRouter({ current: () => "B", releases, retirement: { mutations: "ignore" } }),
+    /retirement.mutations/,
+  );
+});
+
+test("varies cached reads by the routing inputs and keeps document cookies private", async () => {
+  for (const vary of ["Accept, COOKIE", "*"]) {
+    const response = new Response("stream", {
+      headers: { vary, "Cache-Control": "public, max-age=60" },
+    });
+    const route = createSkewRouter({
+      current: () => "A",
+      releases: new Map([["A", () => response]]),
+      header: "X-Farm-Deployment-ID",
+    });
+    for (const headers of [
+      { "x-farm-deployment-id": "A" },
+      page,
+      {},
+      { "x-farm-deployment-id": "retired" },
+    ]) {
+      const result = await route(new Request(origin, { headers }));
+      assert.equal(result.body, response.body);
+      assert.equal(
+        result.headers.get("vary").toLowerCase(),
+        vary === "*" ? "*" : "accept, cookie, x-farm-deployment-id, sec-fetch-dest",
+      );
+      assert.equal(
+        result.headers.get("cache-control"),
+        headers["x-farm-deployment-id"] === "A" ? "public, max-age=60" : "private, no-store",
+      );
+    }
+    assert.equal(response.headers.get("vary"), vary);
+    assert.equal(response.headers.has("set-cookie"), false);
+  }
+});
+
+test("validates client and router settings before sending a request", async () => {
+  const { createSkewClient } = await import("@farming-labs/skew/client");
+  const { releases } = createReleases(["A"]);
+  for (const invalid of [{ header: "bad name" }, { query: " " }]) {
+    assert.throws(() => createSkewClient({ releaseId: "A", ...invalid }), TypeError);
+    assert.throws(() => createSkewRouter({ current: () => "A", releases, ...invalid }), TypeError);
+  }
+  for (const releaseId of ["", null, "a/b", "z".repeat(201)]) {
+    assert.throws(() => createSkewClient({ releaseId }), /releaseId/);
+  }
+});

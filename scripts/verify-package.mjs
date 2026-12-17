@@ -40,3 +40,11 @@ release.close();
 const entry = fileURLToPath(import.meta.resolve("@farming-labs/skew"));
 assert.ok(fs.existsSync(entry.replace(/\.js$/, ".d.ts")), "the tarball ships its types");
 console.log("The packed package routes requests, proxies to a release, and ships its types.");
+
+const { createSkewClient } = await import("@farming-labs/skew/client");
+assert.equal(typeof createSkewClient({ releaseId: "A" }).fetch, "function");
+assert.ok(
+  fs.existsSync(
+    fileURLToPath(import.meta.resolve("@farming-labs/skew/client")).replace(/\.js$/, ".d.ts"),
+  ),
+);
