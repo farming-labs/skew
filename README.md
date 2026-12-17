@@ -44,8 +44,10 @@ that fails. This is version skew. Vercel handles it with
 else: the open page keeps talking to A while new visitors get B.
 
 ```
-open tab  (cookie says A) ──► router ──► A  (kept running for a while)
-new tab   (cookie says B) ──► router ──► B
+old tab fetches data (cookie A)     ──► A
+new tab loads a page                ──► B, sets the shared cookie to B
+old tab fetches data (cookie B)     ──► B
+old tab fetches data (header A)     ──► A, even with cookie B
 ```
 
 ## How it routes
@@ -56,9 +58,19 @@ new tab   (cookie says B) ──► router ──► B
 | Anything else, including a form posted without JavaScript | The release its `x-deployment-id` header, `dpl` query parameter, or `__dpl` cookie names, in that order |
 | A release you never registered, or deleted                | `current`                                                                                               |
 
-The cookie works with any framework and needs no client changes. A framework that also sends the
-release with each request, the way Vercel's Skew Protection expects (`x-deployment-id` or `?dpl=`),
-keeps each tab on its own release even after another tab loads a newer one.
+The cookie works without client changes. All tabs share it. To keep a request on A after
+another tab opens B, send A's build ID with that request. For example, an app that uses the
+default header can make this same-origin request from release A.
+
+```ts
+const releaseId = "A"; // Use the ID embedded in this build.
+const response = await fetch("/api/orders", {
+  headers: { "x-deployment-id": releaseId },
+});
+```
+
+For assets, use a URL like `/assets/page.js?dpl=A`. These signals apply only to the requests
+that carry them. A plain `fetch("/api/orders")` still follows the shared cookie.
 
 ## Frameworks
 
@@ -98,7 +110,7 @@ accept a post whose `Sec-Fetch-Site` is `same-origin`, which browsers send in th
 `Sec-Fetch-Dest` the router relies on.
 
 Then a second tab loaded B, and the first tab navigated again. Farm.js and Next.js kept it on A,
-because they name the release on each request. The others rely on the cookie, which the second tab
+because their navigation requests named A. The others rely on the cookie, which the second tab
 had changed to B: Nuxt, SvelteKit, TanStack Start, and SolidStart got a 404 for A's chunk and
 reloaded onto B, React Router reloaded the page it was on, and Astro rendered B's page inside A's
 document. See [Limits](#limits).
