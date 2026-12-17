@@ -2,7 +2,7 @@
 // bundler emits one: a page, an entry script, and a lazy chunk whose names carry the release.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { createSkewRouter } from "@farming-labs/skew";
+import { createProxy, createSkewRouter } from "@farming-labs/skew";
 import { chromium } from "playwright";
 import { serve } from "srvx";
 
@@ -13,6 +13,7 @@ function createRelease(id) {
 <button id="lazy">lazy</button>
 <button id="lazy-query">lazy with ?dpl=</button>
 <form method="post" action="/form"><button id="submit">submit</button></form>
+<form method="post" action="/login"><button id="login">log in</button></form>
 <output></output>
 <script type="module" src="/assets/entry-${id}.js"></script>`;
   const entry = `const output = document.querySelector("output");
@@ -34,6 +35,18 @@ document.querySelector("#lazy-query").onclick = () => load("/assets/lazy-${id}.j
     if (request.method === "POST" && pathname === "/form") {
       return new Response(`<h1>posted to ${id}</h1>`, { headers: { "content-type": "text/html" } });
     }
+    if (request.method === "POST" && pathname === "/login") {
+      return new Response(null, {
+        status: 303,
+        headers: { location: "/account", "set-cookie": `session=${id}; Path=/; HttpOnly` },
+      });
+    }
+    if (pathname === "/account") {
+      const session = /(?:^|; )session=([^;]*)/.exec(request.headers.get("cookie") ?? "")?.[1];
+      return new Response(`<h1>${id} account, session ${session}</h1>`, {
+        headers: { "content-type": "text/html" },
+      });
+    }
     const file = files.get(pathname);
     if (!file) return new Response("Not found", { status: 404 });
     return new Response(file[1], { headers: { "content-type": file[0] } });
@@ -44,9 +57,21 @@ let browser;
 let server;
 let origin;
 let handle;
+/** The same releases, each served by its own HTTP server. */
+const releaseServers = new Map();
 
 before(async () => {
   browser = await chromium.launch();
+  for (const id of ["A", "B"]) {
+    const release = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      silent: true,
+      fetch: createRelease(id),
+    });
+    await release.ready();
+    releaseServers.set(id, release);
+  }
   server = serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -60,13 +85,16 @@ before(async () => {
 after(async () => {
   await browser?.close();
   await server?.close(true);
+  for (const release of releaseServers.values()) await release.close(true);
 });
 
 /** Release A is live, and a tab has it open. */
-async function openReleaseA(t, { router = true } = {}) {
+async function openReleaseA(t, { router = true, proxy = false } = {}) {
+  const release = (id) =>
+    proxy ? createProxy(new URL(releaseServers.get(id).url).origin) : createRelease(id);
   const releases = new Map([
-    ["A", createRelease("A")],
-    ["B", createRelease("B")],
+    ["A", release("A")],
+    ["B", release("B")],
   ]);
   const state = { current: "A" };
   handle = router
@@ -146,4 +174,15 @@ test("after another tab loads a newer release, only ?dpl= and the header keep th
   assert.equal(await fetchRelease(oldTab), "B");
   assert.equal(await loadChunk(oldTab, "#lazy-query"), "A");
   assert.equal(await fetchRelease(oldTab, { "x-deployment-id": "A" }), "A");
+});
+
+test("behind createProxy, a release's redirect and cookie reach the browser", async (t) => {
+  const { state, oldTab } = await openReleaseA(t, { proxy: true });
+  state.current = "B";
+
+  assert.equal(await loadChunk(oldTab, "#lazy"), "A");
+  await oldTab.click("#login");
+  await oldTab.waitForURL(origin + "/account");
+  // A answered the post and set the cookie. The redirect loads a new page, which gets `current`.
+  assert.equal(await oldTab.textContent("h1"), "B account, session A");
 });
