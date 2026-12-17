@@ -1,0 +1,55 @@
+name: Check
+on:
+  push:
+    branches: ["**"]
+    tags-ignore: ["v*"]
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: 22 }
+          - { os: macos-latest, node: 24 }
+          - { os: windows-latest, node: 24 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npx --yes pnpm@10.9.0 install --frozen-lockfile
+      - run: node --run format:check
+      - run: node --run lint
+      - run: node --run type-check
+      - run: node --run test
+      - name: Install and exercise the tarball
+        shell: bash
+        run: |
+          package=$(npm pack --silent)
+          mkdir consumer
+          cd consumer
+          npm init --yes > /dev/null
+          npm install --ignore-scripts "../$package"
+          cp ../scripts/verify-package.mjs .
+          node verify-package.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: runner.os == 'Linux'
+        with:
+          name: skew-npm-tarball
+          path: farming-labs-skew-*.tgz
+          if-no-files-found: error
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - run: npx --yes pnpm@10.9.0 install --frozen-lockfile
+      - run: ./node_modules/.bin/playwright install --with-deps chromium-headless-shell
+      - run: node --run test:e2e
