@@ -97,3 +97,5 @@ function readCookie(header: string | null, name: string): string | null {
   }
   return null;
 }
+
+export { createProxy } from "./proxy.js";
